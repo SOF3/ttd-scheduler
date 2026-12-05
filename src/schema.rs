@@ -162,8 +162,10 @@ impl ScheduleSlot {
 
     pub fn has_route(&self, route: Route) -> bool {
         match *self {
-            ScheduleSlot::OffsetOnly(_) => false,
-            ScheduleSlot::Composite { route: slot_route, .. } => slot_route == Some(route),
+            ScheduleSlot::OffsetOnly(_) | ScheduleSlot::Composite { route: None, .. } => {
+                route.0 == 0
+            }
+            ScheduleSlot::Composite { route: Some(slot_route), .. } => slot_route == route,
         }
     }
 }

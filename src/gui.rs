@@ -1,6 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{VecDeque};
-use foldhash::HashMap;
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::num::Wrapping;
 use std::ops::{AddAssign, SubAssign};
@@ -10,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use egui::{CursorIcon, Label, Margin, ScrollArea, TextEdit};
+use foldhash::HashMap;
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 

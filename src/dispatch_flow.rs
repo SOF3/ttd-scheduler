@@ -1,11 +1,11 @@
 use std::cmp;
-use std::collections::{BinaryHeap, };
-use foldhash::HashMap;
+use std::collections::BinaryHeap;
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use anyhow::{Context as _, Result};
 use arrayvec::ArrayVec;
+use foldhash::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{

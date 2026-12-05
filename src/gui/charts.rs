@@ -1,6 +1,5 @@
 use std::any::Any;
 use std::borrow::Cow;
-use foldhash::{HashMap, HashSet, SharedSeed, fast};
 use std::hash::{Hash, Hasher};
 use std::num::Wrapping;
 use std::path::PathBuf;
@@ -14,6 +13,7 @@ use egui::{
     Align2, Color32, ComboBox, FontFamily, FontId, Painter, Popup, PopupKind, Pos2, Rect,
     ScrollArea, SetOpenCommand, Slider, Stroke, Style, Vec2, pos2, vec2,
 };
+use foldhash::{HashMap, HashSet, SharedSeed, fast};
 use indexmap::IndexSet;
 use ordered_float::OrderedFloat;
 
@@ -130,6 +130,8 @@ impl State {
                         match setup.simulate(&file.order_list, &mut logger) {
                             Ok(d) => {
                                 logger.vehicle_list = d.vehicles.clone();
+                                logger.vehicle_lines = logger.make_vehicle_lines(d.end_time);
+                                logger.vehicle_events.clear();
                                 match display {
                                     Some(ref mut display) => {
                                         anyhow::ensure!(
@@ -397,7 +399,10 @@ fn show_stringline(
     let mut rendered = HashSet::default();
     for (&order, &offset) in &resolution.order_mapping {
         let Some(order) = order.get(loaded) else { continue };
-        if let Some(dest_id) = order.typed.destination_id() && plot_config.group_by_dest && !rendered.insert(dest_id) {
+        if let Some(dest_id) = order.typed.destination_id()
+            && plot_config.group_by_dest
+            && !rendered.insert(dest_id)
+        {
             continue;
         }
 
@@ -424,24 +429,6 @@ fn show_stringline(
     let mut nearest_hovered_segment = None;
 
     for (file_index, (logger, file)) in loggers.iter().zip(&loaded.files).enumerate() {
-        let vehicle_step_coord = |time: Ticks| {
-            let resolution = &resolution;
-            let plot_config = &*plot_config;
-            move |v: &VehicleStepLog| {
-                let order = match v.lerp_last_order {
-                    Some((prev, lerp)) => ResolveOrder::Lerp(
-                        OrderRef { file_index, order_index: prev },
-                        OrderRef { file_index, order_index: v.current_order },
-                        lerp,
-                    ),
-                    None => {
-                        ResolveOrder::Exact(OrderRef { file_index, order_index: v.current_order })
-                    }
-                };
-                resolution.tick_order_to_pos(plot_config, time, order)
-            }
-        };
-
         for slot in &logger.missed_slots {
             let Some(order_index) = file
                 .order_list
@@ -465,67 +452,96 @@ fn show_stringline(
             );
         }
 
-        let mut steps = logger.steps.iter();
-        let Some(first_step) = steps.next() else { return };
-        let mut vehicle_coords: Vec<_> =
-            first_step.vehicles.iter().map(vehicle_step_coord(first_step.time)).collect();
-
-        for step in steps {
-            for ((vehicle_index, veh_step), coords) in
-                step.vehicles.iter().enumerate().zip(&mut vehicle_coords)
+        for line in &logger.vehicle_lines {
+            let vehicle = VehicleRef { file_index, vehicle_index: line.vehicle_index };
+            let Some(step) = logger.binary_search_step(line.start_time) else { continue };
+            let mut stroke = Stroke::new(
+                1.0,
+                vehicle_stroke_color(vehicle, plot_config, &logger.vehicle_list, step, palette),
+            );
+            if let Some(hv) = hovered.prev.vehicle
+                && hv.vehicle == vehicle
             {
-                let vehicle = VehicleRef { file_index, vehicle_index };
-                let next_coords = vehicle_step_coord(step.time)(veh_step);
-                let prev_coords = mem::replace(coords, next_coords);
+                stroke.color = Color32::from(Hsva::new(ui.time().fract() as f32, 0.8, 0.8, 1.0));
+                ui.request_repaint();
+            }
 
-                let mut stroke = Stroke::new(
-                    1.0,
-                    vehicle_stroke_color(vehicle, plot_config, &logger.vehicle_list, step, palette),
+            let prev_coords = resolution.tick_order_to_pos(
+                plot_config,
+                line.start_time,
+                ResolveOrder::Exact(OrderRef { file_index, order_index: line.start_order }),
+            );
+            let cycle = resolution.num_orders as f32 * resolution.px_per_order;
+            let offset = plot_config.orientation.vector(0.0, cycle);
+            let start_order = resolution
+                .order_mapping
+                .get(&OrderRef { file_index, order_index: line.start_order })
+                .copied()
+                .unwrap_or(0.0);
+            let end_order = resolution
+                .order_mapping
+                .get(&OrderRef { file_index, order_index: line.end_order })
+                .copied()
+                .unwrap_or(0.0);
+            let order_cycle = resolution.num_orders as f32;
+            let change = end_order - start_order;
+            let change = if change > order_cycle * ORDER_WRAP_THRESHOLD {
+                change - order_cycle
+            } else if change < -order_cycle * ORDER_WRAP_THRESHOLD {
+                change + order_cycle
+            } else {
+                change
+            } * resolution.px_per_order
+                * line.travel_lerp.unwrap_or(1.0);
+            let next_coords = prev_coords
+                + plot_config.orientation.vector(
+                    resolution.tick_to_pos(plot_config, line.end_time)
+                        - resolution.tick_to_pos(plot_config, line.start_time),
+                    change,
                 );
-                if let Some(hv) = hovered.prev.vehicle
-                    && hv.vehicle == vehicle
+            let next_order_pos = plot_config.orientation.order(next_coords - resolution.rect.min);
+            let wrap = if next_order_pos < 0.0 {
+                offset
+            } else if next_order_pos >= cycle {
+                -offset
+            } else {
+                Vec2::ZERO
+            };
+            let mut segments: ArrayVec<[Pos2; 2], 2> = ArrayVec::new();
+            if wrap != Vec2::ZERO {
+                let prev_order_pos =
+                    plot_config.orientation.order(prev_coords - resolution.rect.min);
+                let boundary = if next_order_pos < 0.0 { 0.0 } else { cycle };
+                let fraction = (boundary - prev_order_pos) / (next_order_pos - prev_order_pos);
+                let crossing = prev_coords + (next_coords - prev_coords) * fraction;
+                segments.push([prev_coords, crossing]);
+                segments.push([crossing + wrap, next_coords + wrap]);
+            } else {
+                segments.push([prev_coords, next_coords]);
+            }
+
+            for [segment_start, segment_end] in segments {
+                painter.line_segment([segment_start, segment_end], stroke);
+
+                if let Some(hover) = resp.hover_pos()
+                    && Rect::from_two_pos(segment_start, segment_end).expand(10.0).contains(hover)
                 {
-                    stroke.color =
-                        Color32::from(Hsva::new(ui.time().fract() as f32, 0.8, 0.8, 1.0));
-                    ui.request_repaint();
-                }
-
-                let cycle = resolution.num_orders as f32 * resolution.px_per_order;
-                let offset = plot_config.orientation.vector(0.0, cycle);
-                let segments: ArrayVec<[Pos2; 2], 2> =
-                    if plot_config.orientation.order(next_coords - prev_coords)
-                        > cycle * ORDER_WRAP_THRESHOLD
-                    {
-                        [[prev_coords, next_coords - offset], [prev_coords + offset, next_coords]]
-                            .into_iter()
-                            .collect()
-                    } else if plot_config.orientation.order(prev_coords - next_coords)
-                        > cycle * ORDER_WRAP_THRESHOLD
-                    {
-                        [[prev_coords, next_coords + offset], [prev_coords - offset, next_coords]]
-                            .into_iter()
-                            .collect()
-                    } else {
-                        [[prev_coords, next_coords]].into_iter().collect()
-                    };
-
-                for [prev_coords, next_coords] in segments {
-                    painter.line_segment([prev_coords, next_coords], stroke);
-
-                    if let Some(hover) = resp.hover_pos()
-                        && Rect::from_two_pos(prev_coords, next_coords).expand(10.0).contains(hover)
-                    {
-                        let dist = point_segment_dist_sq(hover, prev_coords, next_coords);
-                        if nearest_hovered_segment.is_none_or(|(d, _)| d > dist) {
-                            nearest_hovered_segment = Some((
-                                dist,
-                                HoveredVehicle {
-                                    vehicle,
-                                    prev_order: veh_step.lerp_last_order,
-                                    next_order: veh_step.current_order,
-                                },
-                            ));
-                        }
+                    let dist = point_segment_dist_sq(hover, segment_start, segment_end);
+                    if nearest_hovered_segment.is_none_or(|(d, _)| d > dist) {
+                        let time_delta = plot_config.orientation.time(next_coords - prev_coords);
+                        let progress = (plot_config.orientation.time(hover - prev_coords)
+                            / time_delta)
+                            .clamp(0.0, 1.0);
+                        nearest_hovered_segment = Some((
+                            dist,
+                            HoveredVehicle {
+                                vehicle,
+                                prev_order: line
+                                    .travel_lerp
+                                    .map(|lerp| (line.start_order, lerp * progress)),
+                                next_order: line.end_order,
+                            },
+                        ));
                     }
                 }
             }
@@ -804,10 +820,12 @@ struct SimulationCache {
 
 #[derive(Default)]
 struct Logger {
-    steps:        Vec<StepLog>,
-    missed_slots: Vec<MissedSlot>,
-    vehicle_list: VehicleList,
-    adv_marks:    Vec<AdvMark>,
+    steps:          Vec<StepLog>,
+    missed_slots:   Vec<MissedSlot>,
+    vehicle_list:   VehicleList,
+    adv_marks:      Vec<AdvMark>,
+    vehicle_events: Vec<VehicleEvent>,
+    vehicle_lines:  Vec<VehicleLine>,
 }
 
 struct StepLog {
@@ -818,9 +836,34 @@ struct StepLog {
 
 struct VehicleStepLog {
     current_order:          usize,
-    lerp_last_order:        Option<(usize, f32)>,
+    travel_eta:             Option<Ticks>,
     last_dispatch_schedule: usize,
     last_dispatch_time:     Ticks,
+}
+
+#[derive(Clone, Copy)]
+enum VehicleEventKind {
+    Arrival,
+    Departure,
+    Via,
+}
+
+#[derive(Clone, Copy)]
+struct VehicleEvent {
+    time:          Ticks,
+    vehicle_index: usize,
+    order_index:   usize,
+    kind:          VehicleEventKind,
+}
+
+#[derive(Clone, Copy)]
+struct VehicleLine {
+    vehicle_index: usize,
+    start_time:    Ticks,
+    end_time:      Ticks,
+    start_order:   usize,
+    end_order:     usize,
+    travel_lerp:   Option<f32>,
 }
 
 #[derive(Clone)]
@@ -846,6 +889,67 @@ impl Logger {
             .checked_sub(1)
             .and_then(|index| self.steps.get(index))
     }
+
+    fn make_vehicle_lines(&self, end_time: Ticks) -> Vec<VehicleLine> {
+        let Some(first) = self.steps.first() else { return Vec::new() };
+        let mut previous: Vec<_> = first
+            .vehicles
+            .iter()
+            .enumerate()
+            .map(|(vehicle_index, vehicle)| VehicleEvent {
+                time: first.time,
+                vehicle_index,
+                order_index: vehicle.current_order,
+                kind: VehicleEventKind::Arrival,
+            })
+            .collect();
+        let mut lines = Vec::new();
+        for &event in &self.vehicle_events {
+            if event.time > end_time {
+                break;
+            }
+            let prev = mem::replace(&mut previous[event.vehicle_index], event);
+            if event.time > prev.time {
+                lines.push(VehicleLine {
+                    vehicle_index: event.vehicle_index,
+                    start_time:    prev.time,
+                    end_time:      event.time,
+                    start_order:   prev.order_index,
+                    end_order:     event.order_index,
+                    travel_lerp:   match event.kind {
+                        VehicleEventKind::Departure => None,
+                        VehicleEventKind::Arrival | VehicleEventKind::Via => Some(1.0),
+                    },
+                });
+            }
+        }
+        if let Some(step) = self.binary_search_step(end_time) {
+            for (prev, vehicle) in previous.into_iter().zip(&step.vehicles) {
+                if end_time <= prev.time {
+                    continue;
+                }
+                let travel_lerp = match (prev.kind, vehicle.travel_eta) {
+                    (VehicleEventKind::Departure, Some(eta)) if eta > prev.time => {
+                        Some((end_time - prev.time).0 as f32 / (eta - prev.time).0 as f32)
+                    }
+                    _ => None,
+                };
+                lines.push(VehicleLine {
+                    vehicle_index: prev.vehicle_index,
+                    start_time: prev.time,
+                    end_time,
+                    start_order: prev.order_index,
+                    end_order: if travel_lerp.is_some() {
+                        vehicle.current_order
+                    } else {
+                        prev.order_index
+                    },
+                    travel_lerp,
+                });
+            }
+        }
+        lines
+    }
 }
 
 impl dispatch_flow::Logger for Logger {
@@ -867,15 +971,10 @@ impl dispatch_flow::Logger for Logger {
             .iter()
             .map(|vehicle| VehicleStepLog {
                 current_order:          vehicle.current_order,
-                lerp_last_order:        vehicle.last_order.and_then(|(order, start)| match vehicle
-                    .action
-                {
-                    dispatch_flow::VehicleAction::Traveling { eta } => {
-                        let lerp = (time - start).0 as f32 / (eta - start).0 as f32;
-                        Some((order, lerp))
-                    }
+                travel_eta:             match vehicle.action {
+                    dispatch_flow::VehicleAction::Traveling { eta } => Some(eta),
                     _ => None,
-                }),
+                },
                 last_dispatch_schedule: vehicle.last_dispatch_schedule,
                 last_dispatch_time:     vehicle.last_dispatch_time,
             })
@@ -888,11 +987,23 @@ impl dispatch_flow::Logger for Logger {
         self.missed_slots.push(MissedSlot { schedule_index, time });
     }
 
-    fn arrival(&mut self, time: Ticks, _: usize, order_index: usize) {
+    fn arrival(&mut self, time: Ticks, vehicle_index: usize, order_index: usize) {
+        self.vehicle_events.push(VehicleEvent {
+            time,
+            vehicle_index,
+            order_index,
+            kind: VehicleEventKind::Arrival,
+        });
         self.adv_marks.push(AdvMark { time, order: order_index, char: 'A' });
     }
 
-    fn departure(&mut self, time: Ticks, _: usize, order_index: usize) {
+    fn departure(&mut self, time: Ticks, vehicle_index: usize, order_index: usize) {
+        self.vehicle_events.push(VehicleEvent {
+            time,
+            vehicle_index,
+            order_index,
+            kind: VehicleEventKind::Departure,
+        });
         if let Some(overlap) = self
             .adv_marks
             .iter_mut()
@@ -906,7 +1017,13 @@ impl dispatch_flow::Logger for Logger {
         }
     }
 
-    fn via(&mut self, time: Ticks, _: usize, order_index: usize) {
+    fn via(&mut self, time: Ticks, vehicle_index: usize, order_index: usize) {
+        self.vehicle_events.push(VehicleEvent {
+            time,
+            vehicle_index,
+            order_index,
+            kind: VehicleEventKind::Via,
+        });
         self.adv_marks.push(AdvMark { time, order: order_index, char: 'V' });
     }
 }
