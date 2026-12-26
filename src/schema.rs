@@ -130,6 +130,7 @@ pub struct Schedule {
     pub relative_start_time: Ticks,
     #[serde(default)]
     pub route_ids:           HashMap<Route, String>,
+    #[serde(default, deserialize_with = "allow_null")]
     pub slots:               Vec<ScheduleSlot>,
 }
 
@@ -397,4 +398,11 @@ impl Duration {
             + usize::from(self.seconds);
         ticks_per_minute * num_seconds / 60
     }
+}
+
+fn allow_null<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<T, D::Error> {
+    let option = Option::<T>::deserialize(de)?;
+    Ok(option.unwrap_or_default())
 }

@@ -536,6 +536,8 @@ fn show_stringline(
                             dist,
                             HoveredVehicle {
                                 vehicle,
+                                start_time: line.start_time,
+                                end_time: line.end_time,
                                 prev_order: line
                                     .travel_lerp
                                     .map(|lerp| (line.start_order, lerp * progress)),
@@ -603,9 +605,13 @@ fn show_stringline(
                 .get(hovered_segment.next_order)
                 .and_then(|o| o.typed.destination_name())
                 .unwrap_or("Unknown");
+            let start_time = format_segment_time(hovered_segment.start_time, display.tpm);
+            let end_time = format_segment_time(hovered_segment.end_time, display.tpm);
             match hovered_segment.prev_order {
                 None => {
-                    ui.label(format!("Waiting at {next}"));
+                    ui.label(format!(
+                        "Waiting at {next} (arrived {start_time}, departure {end_time})"
+                    ));
                 }
                 Some((prev, lerp)) => {
                     let prev = order_list
@@ -613,7 +619,10 @@ fn show_stringline(
                         .get(prev)
                         .and_then(|o| o.typed.destination_name())
                         .unwrap_or("Unknown");
-                    ui.label(format!("Traveling {:.0}% from {prev} to {next}", lerp * 100.0));
+                    ui.label(format!(
+                        "Traveling {:.0}% from {prev} ({start_time}) to {next} ({end_time})",
+                        lerp * 100.0
+                    ));
                 }
             }
         },
@@ -1259,19 +1268,6 @@ impl Resolution {
             ResolveOrder::Exact(order) => {
                 (resolve_order(order.into()) + 0.5 - config.order_offset).rem_euclid(cycle)
             }
-            ResolveOrder::Lerp(prev, next, lerp) => {
-                let prev = resolve_order(prev.into()) + 0.5;
-                let next = resolve_order(next.into()) + 0.5;
-                let change = next - prev;
-                let change = if change > cycle * ORDER_WRAP_THRESHOLD {
-                    change - cycle
-                } else if change < -cycle * ORDER_WRAP_THRESHOLD {
-                    change + cycle
-                } else {
-                    change
-                };
-                (prev + lerp * change - config.order_offset).rem_euclid(cycle)
-            }
             ResolveOrder::StartBound(order) => {
                 (resolve_order(order) - config.order_offset).rem_euclid(cycle)
             }
@@ -1349,7 +1345,6 @@ struct PosToTickOrder {
 
 enum ResolveOrder {
     Exact(OrderRef),
-    Lerp(OrderRef, OrderRef, f32),
     StartBound(DestOrOrder),
     EndBound(DestOrOrder),
 }
@@ -1391,8 +1386,20 @@ struct Hovered {
 #[derive(Debug, Clone, Copy)]
 struct HoveredVehicle {
     vehicle:    VehicleRef,
+    start_time: Ticks,
+    end_time:   Ticks,
     prev_order: Option<(usize, f32)>,
     next_order: usize,
+}
+
+fn format_segment_time(ticks: Ticks, ticks_per_minute: Ticks) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        let total_seconds = i64::from(ticks.0) * 60 / i64::from(ticks_per_minute.0);
+        let hours = total_seconds / 3600;
+        let minutes = (total_seconds / 60) % 60;
+        let seconds = total_seconds % 60;
+        write!(f, "{hours}:{minutes:02}:{seconds:02}")
+    })
 }
 
 fn point_segment_dist_sq(point: Pos2, a: Pos2, b: Pos2) -> f32 {
